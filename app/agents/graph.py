@@ -14,7 +14,7 @@ import os
 import uuid
 from collections import Counter
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, TYPE_CHECKING
+from typing import Any, AsyncGenerator, Dict, List, Optional, TYPE_CHECKING
 
 from langgraph.graph import StateGraph, START, END
 from typing_extensions import TypedDict
@@ -219,3 +219,51 @@ async def run_compliance_scan(
         }
     )
     return result["report"]
+
+
+async def stream_compliance_scan_events(
+    resources: list,
+    policy_store: "PolicyStore",
+    scan_id: str | None = None,
+    llm=None,
+) -> AsyncGenerator[dict, None]:
+    """Yield structured progress events as each LangGraph node completes.
+
+    Emits four event types in order:
+      scan_started        – immediately, before any node runs
+      policies_retrieved  – after the RAG retrieval node
+      evaluation_complete – after the deterministic rule-check node
+      complete            – after the report node; includes the full ComplianceReport
+    """
+    scan_id = scan_id or str(uuid.uuid4())
+    compiled = build_compliance_graph(policy_store, llm)
+
+    serialised = [r.model_dump() if hasattr(r, "model_dump") else r for r in resources]
+    initial_state: ComplianceState = {
+        "scan_id": scan_id,
+        "resources": serialised,
+        "resource_policy_map": {},
+        "violations": [],
+        "report": None,
+    }
+
+    yield {"event": "scan_started", "scan_id": scan_id, "resource_count": len(resources)}
+
+    async for chunk in compiled.astream(initial_state, stream_mode="updates"):
+        for node_name, updates in chunk.items():
+            if node_name == "retrieve_policies":
+                mapping = updates.get("resource_policy_map", {})
+                yield {
+                    "event": "policies_retrieved",
+                    "resources_mapped": len(mapping),
+                    "total_policy_refs": sum(len(v) for v in mapping.values()),
+                }
+            elif node_name == "evaluate_compliance":
+                violations = updates.get("violations", [])
+                yield {
+                    "event": "evaluation_complete",
+                    "violation_count": len(violations),
+                    "severity_breakdown": dict(Counter(v["severity"] for v in violations)),
+                }
+            elif node_name == "generate_report":
+                yield {"event": "complete", "report": updates.get("report")}

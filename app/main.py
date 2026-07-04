@@ -1,6 +1,7 @@
 """FastAPI application entry point."""
 from __future__ import annotations
 
+import json
 import os
 import uuid
 from contextlib import asynccontextmanager
@@ -8,10 +9,11 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from app.models import AnalysisRequest, ComplianceReport, ResourceConfig, ResourceType
-from app.agents.graph import run_compliance_scan
+from app.agents.graph import run_compliance_scan, stream_compliance_scan_events
 from app.rag.policy_store import PolicyStore
 
 
@@ -133,3 +135,36 @@ async def run_demo() -> ComplianceReport:
         scan_id=f"demo-{uuid.uuid4().hex[:8]}",
     )
     return ComplianceReport(**report_dict)
+
+
+@app.post("/stream", tags=["compliance"])
+async def stream_analysis(request: AnalysisRequest) -> StreamingResponse:
+    """Stream compliance scan progress as Server-Sent Events (SSE).
+
+    Emits four event types as the LangGraph pipeline advances:
+    - **scan_started** – immediately, with resource count
+    - **policies_retrieved** – after the RAG retrieval node
+    - **evaluation_complete** – after deterministic rule checks, with violation count
+    - **complete** – final event containing the full ComplianceReport
+
+    Consume with `EventSource` in a browser or `curl -N` in the terminal.
+    """
+    if not _policy_store:
+        raise HTTPException(status_code=503, detail="Policy store not initialised")
+
+    scan_id = request.scan_id or str(uuid.uuid4())
+
+    async def sse_generator():
+        async for event in stream_compliance_scan_events(
+            resources=request.resources,
+            policy_store=_policy_store,
+            scan_id=scan_id,
+            llm=_llm,
+        ):
+            yield f"data: {json.dumps(event)}\n\n"
+
+    return StreamingResponse(
+        sse_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )

@@ -39,6 +39,7 @@ ComplianceReport (violations, severity counts, recommendations)
 | Compliance graph | LangGraph `StateGraph` | Orchestrates retrieve → evaluate → report pipeline |
 | Rule engine | Pure Python check functions | Deterministic policy evaluation, no LLM required |
 | LLM layer (optional) | `langchain-anthropic` / Claude | Natural-language executive summary generation |
+| Streaming | LangGraph `astream` + FastAPI `StreamingResponse` | SSE progress events as each graph node completes |
 | API | FastAPI + Pydantic v2 | REST interface with OpenAPI docs |
 
 ## Policies covered
@@ -75,7 +76,12 @@ uvicorn app.main:app --reload
 # 4. Run the demo scan (pre-built sample resources with known violations)
 curl -s -X POST http://localhost:8000/demo | python3 -m json.tool
 
-# 5. View API docs
+# 5. Watch the scan stream in real-time (SSE)
+curl -N -s -X POST http://localhost:8000/stream \
+  -H "Content-Type: application/json" \
+  -d '{"resources": [{"id": "sg-1", "name": "prod-sg", "type": "network", "properties": {"ingress_rules": [{"port": "22", "cidr": "0.0.0.0/0"}]}}]}'
+
+# 6. View API docs
 open http://localhost:8000/docs
 ```
 
@@ -131,6 +137,20 @@ curl -s -X POST http://localhost:8000/analyze \
 }
 ```
 
+### Streaming scan (SSE)
+
+The `/stream` endpoint emits Server-Sent Events so a client can display live progress as the LangGraph pipeline advances through its nodes:
+
+```
+data: {"event": "scan_started", "scan_id": "abc123", "resource_count": 2}
+
+data: {"event": "policies_retrieved", "resources_mapped": 2, "total_policy_refs": 8}
+
+data: {"event": "evaluation_complete", "violation_count": 4, "severity_breakdown": {"critical": 2, "high": 2}}
+
+data: {"event": "complete", "report": { ... full ComplianceReport ... }}
+```
+
 ## Running tests
 
 ```bash
@@ -161,7 +181,9 @@ tests/
 
 ## Design notes
 
-**Why LangGraph instead of a plain pipeline?** The state machine makes it easy to add parallel branches (e.g. concurrent policy retrieval per resource type), conditional edges (e.g. skip LLM when violation count is zero), or human-in-the-loop review steps — without restructuring the business logic.
+**Why LangGraph instead of a plain pipeline?** The state machine makes it easy to add parallel branches (e.g. concurrent policy retrieval per resource type), conditional edges (e.g. skip LLM when violation count is zero), or human-in-the-loop review steps — without restructuring the business logic. It also exposes `astream` for free, enabling the SSE endpoint with no additional synchronization code.
+
+**Why SSE streaming?** Long compliance scans across many resources can take several seconds. The `/stream` endpoint lets a dashboard show incremental progress (retrieved → evaluated → complete) by consuming the `astream` output from LangGraph one node at a time, without polling or websockets.
 
 **Why deterministic rule checks?** Compliance decisions must be auditable. The LLM layer generates human-friendly descriptions but never controls the pass/fail verdict — that stays in pure Python functions where each check can be unit-tested in isolation.
 

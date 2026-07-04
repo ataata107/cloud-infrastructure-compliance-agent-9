@@ -13,7 +13,7 @@ os.environ.setdefault("MOCK_EMBEDDINGS", "1")
 from app.models import ResourceConfig, ResourceType, Severity
 from app.data.policies import COMPLIANCE_POLICIES, POLICY_CHECKS
 from app.rag.policy_store import PolicyStore
-from app.agents.graph import run_compliance_scan
+from app.agents.graph import run_compliance_scan, stream_compliance_scan_events
 
 
 # ---------------------------------------------------------------------------
@@ -241,3 +241,79 @@ class TestAPI:
         assert ResourceType.NETWORK in types
         assert ResourceType.DATABASE in types
         assert ResourceType.STORAGE in types
+
+
+# ---------------------------------------------------------------------------
+# Streaming event tests
+# ---------------------------------------------------------------------------
+
+class TestStreamingEvents:
+    def _collect(self, coro):
+        return asyncio.get_event_loop().run_until_complete(coro)
+
+    def _collect_events(self, resources, store, **kwargs):
+        async def _gather():
+            events = []
+            async for e in stream_compliance_scan_events(resources, store, **kwargs):
+                events.append(e)
+            return events
+        return self._collect(_gather())
+
+    def test_event_sequence(self, store):
+        resources = [
+            ResourceConfig(
+                id="sg-stream",
+                name="sg-stream",
+                type=ResourceType.NETWORK,
+                properties={"ingress_rules": [{"port": "22", "cidr": "0.0.0.0/0"}]},
+            )
+        ]
+        events = self._collect_events(resources, store)
+        names = [e["event"] for e in events]
+        assert names == ["scan_started", "policies_retrieved", "evaluation_complete", "complete"]
+
+    def test_scan_started_metadata(self, store):
+        resources = [
+            ResourceConfig(id="ec2-a", name="ec2-a", type=ResourceType.COMPUTE),
+            ResourceConfig(id="ec2-b", name="ec2-b", type=ResourceType.COMPUTE),
+        ]
+        events = self._collect_events(resources, store, scan_id="streaming-test-999")
+        started = events[0]
+        assert started["event"] == "scan_started"
+        assert started["scan_id"] == "streaming-test-999"
+        assert started["resource_count"] == 2
+
+    def test_evaluation_complete_violation_count(self, store):
+        resources = [
+            ResourceConfig(
+                id="rds-stream",
+                name="rds-stream",
+                type=ResourceType.DATABASE,
+                properties={
+                    "publicly_accessible": True,
+                    "storage_encrypted": False,
+                    "backup_retention_days": 1,
+                },
+            )
+        ]
+        events = self._collect_events(resources, store)
+        eval_event = next(e for e in events if e["event"] == "evaluation_complete")
+        assert eval_event["violation_count"] >= 3
+        assert "critical" in eval_event["severity_breakdown"]
+
+    def test_complete_event_contains_full_report(self, store):
+        resources = [
+            ResourceConfig(id="iam-stream", name="iam-stream", type=ResourceType.IAM)
+        ]
+        events = self._collect_events(resources, store)
+        complete = next(e for e in events if e["event"] == "complete")
+        report = complete["report"]
+        assert report is not None
+        for key in ("scan_id", "violations", "severity_counts", "summary", "recommendations"):
+            assert key in report
+
+    def test_scan_id_propagates_to_report(self, store):
+        resources = [ResourceConfig(id="sg-id", name="sg-id", type=ResourceType.NETWORK)]
+        events = self._collect_events(resources, store, scan_id="propagate-scan-007")
+        complete = next(e for e in events if e["event"] == "complete")
+        assert complete["report"]["scan_id"] == "propagate-scan-007"
