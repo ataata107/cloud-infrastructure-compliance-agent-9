@@ -32,6 +32,7 @@ class ComplianceState(TypedDict):
     resources: List[Dict[str, Any]]          # serialised ResourceConfig dicts
     resource_policy_map: Dict[str, List[str]] # resource_id -> [policy_id, ...]
     violations: List[Dict[str, Any]]          # serialised Violation dicts
+    immediate_actions: List[str]              # populated by escalation node when critical violations exist
     report: Optional[Dict[str, Any]]          # serialised ComplianceReport
 
 
@@ -86,6 +87,27 @@ def _evaluate_compliance(state: ComplianceState) -> dict:
     return {"violations": violations}
 
 
+def _escalate_critical(state: ComplianceState) -> dict:
+    """Generate targeted immediate-action items for every unique CRITICAL violation."""
+    seen: set[str] = set()
+    actions: list[str] = []
+    for v in state["violations"]:
+        if v["severity"] == "critical" and v["policy_id"] not in seen:
+            actions.append(
+                f"IMMEDIATE [{v['resource_name']}] — {v['remediation']} "
+                f"({v['policy_id']}: {v['policy_name']})"
+            )
+            seen.add(v["policy_id"])
+    return {"immediate_actions": actions}
+
+
+def _route_after_evaluation(state: ComplianceState) -> str:
+    """Conditional edge: route to escalation when critical violations exist."""
+    if any(v["severity"] == "critical" for v in state["violations"]):
+        return "escalate_critical"
+    return "generate_report"
+
+
 def _generate_report(state: ComplianceState, llm=None) -> dict:
     violations = state["violations"]
     resources = state["resources"]
@@ -110,6 +132,7 @@ def _generate_report(state: ComplianceState, llm=None) -> dict:
         "severity_counts": severity_counts,
         "summary": summary,
         "recommendations": recommendations,
+        "immediate_actions": state.get("immediate_actions", []),
     }
     return {"report": report}
 
@@ -182,16 +205,33 @@ def _top_recommendations(violations: list) -> list[str]:
 # ---------------------------------------------------------------------------
 
 def build_compliance_graph(policy_store: "PolicyStore", llm=None):
-    """Compile and return the LangGraph compliance checking state machine."""
+    """Compile and return the LangGraph compliance checking state machine.
+
+    Graph topology:
+        retrieve_policies -> evaluate_compliance
+                                    |
+              (has critical?) ──────┤
+                    yes             no
+                    ▼               ▼
+          escalate_critical   generate_report
+                    │               ▲
+                    └───────────────┘
+    """
     graph = StateGraph(ComplianceState)
 
     graph.add_node("retrieve_policies", lambda s: _retrieve_policies(s, policy_store))
     graph.add_node("evaluate_compliance", _evaluate_compliance)
+    graph.add_node("escalate_critical", _escalate_critical)
     graph.add_node("generate_report", lambda s: _generate_report(s, llm))
 
     graph.add_edge(START, "retrieve_policies")
     graph.add_edge("retrieve_policies", "evaluate_compliance")
-    graph.add_edge("evaluate_compliance", "generate_report")
+    graph.add_conditional_edges(
+        "evaluate_compliance",
+        _route_after_evaluation,
+        {"escalate_critical": "escalate_critical", "generate_report": "generate_report"},
+    )
+    graph.add_edge("escalate_critical", "generate_report")
     graph.add_edge("generate_report", END)
 
     return graph.compile()
@@ -215,6 +255,7 @@ async def run_compliance_scan(
             "resources": [r.model_dump() if hasattr(r, "model_dump") else r for r in resources],
             "resource_policy_map": {},
             "violations": [],
+            "immediate_actions": [],
             "report": None,
         }
     )
@@ -244,6 +285,7 @@ async def stream_compliance_scan_events(
         "resources": serialised,
         "resource_policy_map": {},
         "violations": [],
+        "immediate_actions": [],
         "report": None,
     }
 
@@ -264,6 +306,13 @@ async def stream_compliance_scan_events(
                     "event": "evaluation_complete",
                     "violation_count": len(violations),
                     "severity_breakdown": dict(Counter(v["severity"] for v in violations)),
+                }
+            elif node_name == "escalate_critical":
+                actions = updates.get("immediate_actions", [])
+                yield {
+                    "event": "escalation_triggered",
+                    "critical_action_count": len(actions),
+                    "immediate_actions": actions,
                 }
             elif node_name == "generate_report":
                 yield {"event": "complete", "report": updates.get("report")}

@@ -141,10 +141,11 @@ async def run_demo() -> ComplianceReport:
 async def stream_analysis(request: AnalysisRequest) -> StreamingResponse:
     """Stream compliance scan progress as Server-Sent Events (SSE).
 
-    Emits four event types as the LangGraph pipeline advances:
+    Emits the following event types as the LangGraph pipeline advances:
     - **scan_started** – immediately, with resource count
     - **policies_retrieved** – after the RAG retrieval node
     - **evaluation_complete** – after deterministic rule checks, with violation count
+    - **escalation_triggered** – only when CRITICAL violations exist; includes immediate action items
     - **complete** – final event containing the full ComplianceReport
 
     Consume with `EventSource` in a browser or `curl -N` in the terminal.

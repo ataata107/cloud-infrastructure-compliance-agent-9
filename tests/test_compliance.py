@@ -259,13 +259,34 @@ class TestStreamingEvents:
             return events
         return self._collect(_gather())
 
-    def test_event_sequence(self, store):
+    def test_event_sequence_with_critical(self, store):
+        """Critical violation (NET-001) triggers the escalation_triggered event."""
         resources = [
             ResourceConfig(
                 id="sg-stream",
                 name="sg-stream",
                 type=ResourceType.NETWORK,
                 properties={"ingress_rules": [{"port": "22", "cidr": "0.0.0.0/0"}]},
+            )
+        ]
+        events = self._collect_events(resources, store)
+        names = [e["event"] for e in events]
+        assert names == [
+            "scan_started",
+            "policies_retrieved",
+            "evaluation_complete",
+            "escalation_triggered",
+            "complete",
+        ]
+
+    def test_event_sequence_without_critical(self, store):
+        """High-only violations (STG-001, STG-002) skip the escalation node."""
+        resources = [
+            ResourceConfig(
+                id="s3-high-only",
+                name="s3-high-only",
+                type=ResourceType.STORAGE,
+                properties={"encrypted": False, "block_public_access": False},
             )
         ]
         events = self._collect_events(resources, store)
@@ -317,3 +338,80 @@ class TestStreamingEvents:
         events = self._collect_events(resources, store, scan_id="propagate-scan-007")
         complete = next(e for e in events if e["event"] == "complete")
         assert complete["report"]["scan_id"] == "propagate-scan-007"
+
+    def test_escalation_event_contains_actions(self, store):
+        """escalation_triggered event carries non-empty immediate_actions for critical violations."""
+        resources = [
+            ResourceConfig(
+                id="db-crit",
+                name="db-crit",
+                type=ResourceType.DATABASE,
+                properties={"publicly_accessible": True},
+            )
+        ]
+        events = self._collect_events(resources, store)
+        escalation = next((e for e in events if e["event"] == "escalation_triggered"), None)
+        assert escalation is not None
+        assert escalation["critical_action_count"] >= 1
+        assert len(escalation["immediate_actions"]) >= 1
+        assert "IMMEDIATE" in escalation["immediate_actions"][0]
+
+
+# ---------------------------------------------------------------------------
+# Conditional routing graph tests
+# ---------------------------------------------------------------------------
+
+class TestConditionalRouting:
+    def test_critical_violations_populate_immediate_actions(self, store):
+        """Reports for resources with CRITICAL violations include immediate_actions."""
+        resources = [
+            ResourceConfig(
+                id="rds-crit",
+                name="rds-crit",
+                type=ResourceType.DATABASE,
+                properties={"publicly_accessible": True},  # DB-001: CRITICAL
+            )
+        ]
+        report = asyncio.get_event_loop().run_until_complete(
+            run_compliance_scan(resources, store)
+        )
+        assert len(report["immediate_actions"]) >= 1
+        assert any("IMMEDIATE" in a for a in report["immediate_actions"])
+
+    def test_non_critical_violations_produce_empty_immediate_actions(self, store):
+        """Reports with only HIGH/MEDIUM violations have an empty immediate_actions list."""
+        resources = [
+            ResourceConfig(
+                id="s3-nocrit",
+                name="s3-nocrit",
+                type=ResourceType.STORAGE,
+                properties={"encrypted": False, "block_public_access": False},
+            )
+        ]
+        report = asyncio.get_event_loop().run_until_complete(
+            run_compliance_scan(resources, store)
+        )
+        assert report["violation_count"] > 0
+        assert report["immediate_actions"] == []
+
+    def test_immediate_actions_unique_per_policy(self, store):
+        """Each critical policy produces at most one immediate action even across multiple resources."""
+        resources = [
+            ResourceConfig(
+                id="db-a",
+                name="db-a",
+                type=ResourceType.DATABASE,
+                properties={"publicly_accessible": True},
+            ),
+            ResourceConfig(
+                id="db-b",
+                name="db-b",
+                type=ResourceType.DATABASE,
+                properties={"publicly_accessible": True},
+            ),
+        ]
+        report = asyncio.get_event_loop().run_until_complete(
+            run_compliance_scan(resources, store)
+        )
+        policy_mentions = [a for a in report["immediate_actions"] if "DB-001" in a]
+        assert len(policy_mentions) == 1

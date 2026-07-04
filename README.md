@@ -8,27 +8,32 @@ An end-to-end **agentic AI system** that evaluates cloud infrastructure configur
 POST /analyze
      │
      ▼
-┌─────────────────────────────────────────────────────────┐
-│                  LangGraph State Machine                 │
-│                                                         │
-│  ┌──────────────────┐    ┌──────────────────────────┐  │
-│  │ retrieve_policies│───▶│  evaluate_compliance     │  │
-│  │                  │    │                          │  │
-│  │ FAISS semantic   │    │ Deterministic rule checks│  │
-│  │ search over 13+  │    │ (zero LLM dependency)    │  │
-│  │ policy embeddings│    └─────────────┬────────────┘  │
-│  └──────────────────┘                  │               │
-│                                        ▼               │
-│                          ┌─────────────────────────┐   │
-│                          │    generate_report       │   │
-│                          │                          │   │
-│                          │ Template summary  OR     │   │
-│                          │ Claude executive summary │   │
-│                          └─────────────────────────┘   │
-└─────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────┐
+│                    LangGraph State Machine                    │
+│                                                              │
+│  ┌──────────────────┐    ┌──────────────────────────────┐   │
+│  │ retrieve_policies│───▶│    evaluate_compliance       │   │
+│  │                  │    │                              │   │
+│  │ FAISS semantic   │    │ Deterministic rule checks    │   │
+│  │ search over 13+  │    │ (zero LLM dependency)        │   │
+│  │ policy embeddings│    └──────────────┬───────────────┘   │
+│  └──────────────────┘                   │                   │
+│                               conditional edge               │
+│                          (any CRITICAL violations?)          │
+│                         yes ──────┤──────── no              │
+│                          ▼        │          ▼              │
+│             ┌─────────────────┐   │  ┌───────────────────┐  │
+│             │ escalate_critical│   │  │  generate_report  │  │
+│             │                 │   │  │                   │  │
+│             │ Immediate action│   │  │ Template summary  │  │
+│             │ items per unique│   │  │ OR Claude summary │  │
+│             │ critical policy │   │  └─────────┬─────────┘  │
+│             └────────┬────────┘   │            │            │
+│                      └────────────┴────────────┘            │
+└──────────────────────────────────────────────────────────────┘
      │
      ▼
-ComplianceReport (violations, severity counts, recommendations)
+ComplianceReport (violations, severity counts, recommendations, immediate_actions)
 ```
 
 ### Key components
@@ -148,6 +153,9 @@ data: {"event": "policies_retrieved", "resources_mapped": 2, "total_policy_refs"
 
 data: {"event": "evaluation_complete", "violation_count": 4, "severity_breakdown": {"critical": 2, "high": 2}}
 
+# Only emitted when CRITICAL violations are present:
+data: {"event": "escalation_triggered", "critical_action_count": 2, "immediate_actions": ["IMMEDIATE [prod-sg] — ...", ...]}
+
 data: {"event": "complete", "report": { ... full ComplianceReport ... }}
 ```
 
@@ -181,7 +189,9 @@ tests/
 
 ## Design notes
 
-**Why LangGraph instead of a plain pipeline?** The state machine makes it easy to add parallel branches (e.g. concurrent policy retrieval per resource type), conditional edges (e.g. skip LLM when violation count is zero), or human-in-the-loop review steps — without restructuring the business logic. It also exposes `astream` for free, enabling the SSE endpoint with no additional synchronization code.
+**Why LangGraph instead of a plain pipeline?** The state machine makes it easy to add parallel branches (e.g. concurrent policy retrieval per resource type), conditional edges, or human-in-the-loop review steps — without restructuring the business logic. It also exposes `astream` for free, enabling the SSE endpoint with no additional synchronization code.
+
+**Why conditional routing?** After evaluating compliance, the graph dynamically routes based on violation severity: CRITICAL findings trigger a dedicated `escalate_critical` node that generates targeted `immediate_actions` — distinct from general `recommendations` — before the final report is assembled. Non-critical scans skip this node entirely. This `add_conditional_edges` pattern lets each severity tier have its own downstream logic without branching inside a single monolithic function.
 
 **Why SSE streaming?** Long compliance scans across many resources can take several seconds. The `/stream` endpoint lets a dashboard show incremental progress (retrieved → evaluated → complete) by consuming the `astream` output from LangGraph one node at a time, without polling or websockets.
 

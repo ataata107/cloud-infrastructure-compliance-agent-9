@@ -60,6 +60,7 @@ class ComplianceReport(BaseModel):
     severity_counts: Dict[str, int]
     summary: str
     recommendations: List[str]
+    immediate_actions: List[str] = Field(default_factory=list)
 
 
 class AnalysisRequest(BaseModel):
